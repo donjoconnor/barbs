@@ -34,3 +34,7 @@ details{background:var(--card);border-radius:10px;padding:8px;margin:8px 0}
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:2px;margin:6px 0}
 .row input{flex:1;min-width:150px}
 #log{color:var(--mute);font-size:14px;padding-left:20px;max-height:200px;overflow:auto}
+
+#welcome{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;align-items:center;justify-content:center;text-align:center;cursor:pointer;-webkit-tap-highlight-color:transparent}
+#welcome .tap{font-size:30px;font-weight:700;margin:28px 0 18px;padding:18px 34px;border:2px solid var(--ink);border-radius:16px;display:inline-block}
+#soundhint.bad{color:#ff8a80}

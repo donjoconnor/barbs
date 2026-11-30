@@ -46,7 +46,20 @@ function testSound() {
   unlockAudio();
   if (!HAS_TTS) { setStatus('This browser has no speech output.', 'bad'); return; }
   speak('Sound test. Player one has one thousand two hundred fifty. Player two has six hundred.');
-  setTimeout(() => { if (!speechSynthesis.speaking && speaking) setStatus('No speech started. Check the volume buttons, and the Silent switch, then tap Test sound again.', 'bad'); }, 1500);
+  checkSoundStarted();
+}
+function soundHint(show) { const h = $('soundhint'); if (h) h.classList.toggle('hidden', !show); }
+function checkSoundStarted() {
+  soundHint(false);
+  setTimeout(() => { if (!speechSynthesis.speaking && speaking) { soundHint(true); setStatus('No speech started. Check the volume buttons and the Silent switch, then tap Test sound again.', 'bad'); } }, 1500);
+}
+function welcome() {
+  const w = $('welcome'); if (!w || w.classList.contains('hidden')) return;
+  unlockAudio(); // synchronous inside the tap
+  w.classList.add('hidden');
+  if (!HAS_TTS) { soundHint(true); return; }
+  speak('Welcome to Barbs Scorekeeper. Sound is working.');
+  checkSoundStarted();
 }
 
 // ---------- speech in ----------
@@ -262,6 +275,7 @@ function setup() {
     try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {}); } catch (_) {}
   };
   document.querySelectorAll('.testsound').forEach(b => b.onclick = testSound);
+  $('welcome').onclick = welcome; $('welcome').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') welcome(); };
   document.querySelectorAll('#faceentry [data-f]').forEach(b => b.onclick = () => {
     if (phase !== 'roll' && phase !== 'confirmRoll') return;
     if (phase === 'confirmRoll') { clearTimeout(confirmTimer); pending = null; phase = 'roll'; }
