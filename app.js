@@ -13,19 +13,46 @@ let g = null, phase = 'setup', pending = null, history = [], lastRoll = null;
 let selected = new Set(), manual = [], confirmTimer = null;
 
 // ---------- speech out ----------
-let speaking = false, quietUntil = 0;
+// iPhone notes: Safari only allows speech after a tap, so the first speak() must run synchronously
+// inside a tap (Start game / Test sound). A live microphone (speech recognition) can silence or
+// re-route speech output on iOS, so the mic is paused while the app talks and restarted after.
+let speaking = false, quietUntil = 0, voice = null, speakSeq = 0, audioUnlocked = false;
+const HAS_TTS = 'speechSynthesis' in window;
+function pickVoice() {
+  if (!HAS_TTS) return; const vs = speechSynthesis.getVoices() || [];
+  voice = vs.find(v => /^en[-_]US/i.test(v.lang) && v.localService) || vs.find(v => /^en[-_]US/i.test(v.lang)) || vs.find(v => /^en/i.test(v.lang)) || null;
+}
+if (HAS_TTS) { pickVoice(); try { speechSynthesis.addEventListener('voiceschanged', pickVoice); } catch (_) { speechSynthesis.onvoiceschanged = pickVoice; } }
+function unlockAudio() { // call synchronously inside a tap
+  if (audioUnlocked) return; audioUnlocked = true;
+  try { const AC = window.AudioContext || window.webkitAudioContext; if (AC) { const ac = new AC(); const b = ac.createBuffer(1, 1, 22050), src = ac.createBufferSource(); src.buffer = b; src.connect(ac.destination); src.start(0); ac.resume && ac.resume(); } } catch (_) {}
+  if (HAS_TTS) { try { speechSynthesis.resume(); } catch (_) {} pickVoice(); }
+}
 function speak(text, then) {
   setStatus(text);
-  const done = () => { speaking = false; quietUntil = Date.now() + 400; micDot(); then && then(); };
-  if (!('speechSynthesis' in window) || window.__muteSpeech) { setTimeout(done, 10); return; }
-  speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text); u.rate = 1.08;
-  u.onend = done; u.onerror = done; speaking = true; micDot();
-  speechSynthesis.speak(u);
+  const my = ++speakSeq; let fin = false;
+  const done = () => { if (fin) return; fin = true; if (my !== speakSeq) return; speaking = false; quietUntil = Date.now() + 400; micDot(); setTimeout(recStart, 300); then && then(); };
+  if (!HAS_TTS || window.__muteSpeech) { setTimeout(done, 10); return; }
+  speaking = true; micDot(); recStop();
+  const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = 1.0; u.volume = 1; if (voice) u.voice = voice;
+  u.onend = done; u.onerror = done;
+  const busy = speechSynthesis.speaking || speechSynthesis.pending;
+  if (busy) speechSynthesis.cancel();
+  const go = () => { try { speechSynthesis.resume(); } catch (_) {} speechSynthesis.speak(u); };
+  if (busy) setTimeout(go, 120); else go(); // iOS can drop an utterance queued right after cancel()
+  setTimeout(done, 2500 + text.length * 90); // iOS sometimes never fires onend; don't hang the game
+}
+function testSound() {
+  unlockAudio();
+  if (!HAS_TTS) { setStatus('This browser has no speech output.', 'bad'); return; }
+  speak('Sound test. Player one has one thousand two hundred fifty. Player two has six hundred.');
+  setTimeout(() => { if (!speechSynthesis.speaking && speaking) setStatus('No speech started. Check the volume buttons, and the Silent switch, then tap Test sound again.', 'bad'); }, 1500);
 }
 
 // ---------- speech in ----------
-let rec = null, recWanted = false, handled = {};
+let rec = null, recWanted = false, recRunning = false, handled = {};
+function recStart() { if (!rec || !recWanted || speaking || recRunning) return; try { rec.start(); recRunning = true; micDot(true); } catch (_) {} }
+function recStop() { if (rec && recRunning) { try { rec.abort(); } catch (_) {} } }
 function startVoice() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { $('heardtxt').textContent = 'Voice not available in this browser. Use the touch backup.'; return; }
@@ -44,8 +71,8 @@ function startVoice() {
     if (r.isFinal) fire(); else interimT = setTimeout(fire, 800); // iPhone may never send final text
   };
   rec.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { recWanted = false; $('heardtxt').textContent = 'Microphone or speech recognition is blocked. Check Siri and microphone settings.'; } };
-  rec.onend = () => { handled = {}; micDot(); if (recWanted) setTimeout(() => { try { rec.start(); micDot(true); } catch (_) {} }, 250); };
-  recWanted = true; try { rec.start(); micDot(true); } catch (_) {}
+  rec.onend = () => { recRunning = false; handled = {}; micDot(); if (recWanted && !speaking) setTimeout(recStart, 250); };
+  recWanted = true; recStart();
 }
 function micDot(on) { const d = $('micdot'); d.className = 'mic' + (speaking ? ' speak' : (recWanted || on ? ' on' : '')); }
 
@@ -225,14 +252,16 @@ function setup() {
   const names = () => { const n = +sel.value, box = $('names'), old = [...box.querySelectorAll('input')].map(i => i.value);
     box.innerHTML = ''; for (let i = 0; i < n; i++) { const inp = document.createElement('input'); inp.value = old[i] || `Player ${i + 1}`; box.appendChild(inp); } };
   sel.onchange = names; names();
-  $('start').onclick = async () => {
+  $('start').onclick = () => {
+    unlockAudio(); // must stay synchronous inside the tap for iPhone Safari
     const ns = [...$('names').querySelectorAll('input')].map((i, k) => i.value.trim() || `Player ${k + 1}`);
     g = newGame(ns); phase = 'roll'; history = [];
     $('setup').classList.add('hidden'); $('game').classList.remove('hidden'); render();
-    try { await navigator.wakeLock?.request('screen'); } catch (_) {}
+    speak(`New game, ${ns.length} players. ${nextPrompt()}`); // first speech inside the tap
     startVoice(); startCamera();
-    speak(`New game, ${ns.length} players. ${nextPrompt()}`);
+    try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {}); } catch (_) {}
   };
+  document.querySelectorAll('.testsound').forEach(b => b.onclick = testSound);
   document.querySelectorAll('#faceentry [data-f]').forEach(b => b.onclick = () => {
     if (phase !== 'roll' && phase !== 'confirmRoll') return;
     if (phase === 'confirmRoll') { clearTimeout(confirmTimer); pending = null; phase = 'roll'; }
@@ -250,7 +279,7 @@ function setup() {
   $('cmd').onkeydown = e => { if (e.key === 'Enter') $('cmdgo').onclick(); };
   $('snap').onclick = snapPhoto;
   $('newgame').onclick = () => heard('new game');
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
 }
 setup();
 window.__barbs = { heard, proposeRoll, state: () => ({ g, phase, pending }) };
