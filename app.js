@@ -18,10 +18,27 @@ let selected = new Set(), manual = [], confirmTimer = null;
 // re-route speech output on iOS, so the mic is paused while the app talks and restarted after.
 let speaking = false, quietUntil = 0, voice = null, speakSeq = 0, audioUnlocked = false;
 const HAS_TTS = 'speechSynthesis' in window;
+// Voice choice (Donald, Nov 30 2026): Ava by default, Premium > Enhanced > plain; then Samantha;
+// then any other en-US voice. Never novelty voices; avoid compact voices when identifiable. No picker.
+const NOVELTY = /\b(albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|fred|junior|ralph|kathy|eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)\b/i;
+function vQuality(v) { const s = `${v.name} ${v.voiceURI}`.toLowerCase();
+  if (/premium/.test(s)) return 3; if (/enhanced/.test(s)) return 2; if (/compact/.test(s)) return 0; return 1; }
+function vLabel(v) { if (!v) return 'none'; const q = vQuality(v); const tag = q === 3 ? 'Premium' : q === 2 ? 'Enhanced' : q === 0 ? 'Compact' : '';
+  return tag && !new RegExp(tag, 'i').test(v.name) ? `${v.name} (${tag})` : v.name; }
+function vScore(v) {
+  const name = `${v.name} ${v.voiceURI}`, q = vQuality(v);
+  if (!/^en[-_]US/i.test(v.lang) || NOVELTY.test(v.name) || /eloquence/i.test(v.voiceURI)) return -1;
+  let base = /\bava\b/i.test(name) ? 300 : /\bsamantha\b/i.test(name) ? 200 : 100;
+  return base + q * 10 + (q === 0 ? -50 : 0);
+}
 function pickVoice() {
   if (!HAS_TTS) return; const vs = speechSynthesis.getVoices() || [];
-  voice = vs.find(v => /^en[-_]US/i.test(v.lang) && v.localService) || vs.find(v => /^en[-_]US/i.test(v.lang)) || vs.find(v => /^en/i.test(v.lang)) || null;
+  let best = null, bs = -1; for (const v of vs) { const sc = vScore(v); if (sc > bs) { bs = sc; best = v; } }
+  voice = best || vs.find(v => /^en/i.test(v.lang) && !NOVELTY.test(v.name)) || null;
+  const el = $('voicename'); if (el) el.textContent = vs.length ? `Voice: ${vLabel(voice)}` : 'Voice: loading...';
+  const hint = $('avahint'); if (hint) hint.classList.toggle('hidden', !vs.length || !!(voice && /\bava\b/i.test(`${voice.name} ${voice.voiceURI}`)));
 }
+window.__voiceTest = { vScore, vLabel };
 if (HAS_TTS) { pickVoice(); try { speechSynthesis.addEventListener('voiceschanged', pickVoice); } catch (_) { speechSynthesis.onvoiceschanged = pickVoice; } }
 function unlockAudio() { // call synchronously inside a tap
   if (audioUnlocked) return; audioUnlocked = true;
@@ -34,7 +51,7 @@ function speak(text, then) {
   const done = () => { if (fin) return; fin = true; if (my !== speakSeq) return; speaking = false; quietUntil = Date.now() + 400; micDot(); setTimeout(recStart, 300); then && then(); };
   if (!HAS_TTS || window.__muteSpeech) { setTimeout(done, 10); return; }
   speaking = true; micDot(); recStop();
-  const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = 1.0; u.volume = 1; if (voice) u.voice = voice;
+  const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = 1.0; u.volume = 1; if (voice) { try { u.voice = voice; } catch (_) {} }
   u.onend = done; u.onerror = done;
   const busy = speechSynthesis.speaking || speechSynthesis.pending;
   if (busy) speechSynthesis.cancel();
