@@ -1,0 +1,256 @@
+// Barbs scorekeeper UI. Scoring only: no roll/bank advice, no pre-selected keeps.
+import { newGame, applyRoll, applyKeep, applyBank, canBank, keepPoints, scoringDice, TARGET } from './scoring.js';
+import { parseCommand } from './voice-parse.js';
+import { readDice, toGray } from './dice-cv.js';
+
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('en-US');
+const WORD = ['zero', 'one', 'two', 'three', 'four', 'five', 'six'];
+const facesSay = f => f.map(x => WORD[x]).join(', ');
+const CONFIRM_MS = 2500, STEADY_N = 4, FRAME_MS = 250;
+
+let g = null, phase = 'setup', pending = null, history = [], lastRoll = null;
+let selected = new Set(), manual = [], confirmTimer = null;
+
+// ---------- speech out ----------
+let speaking = false, quietUntil = 0;
+function speak(text, then) {
+  setStatus(text);
+  const done = () => { speaking = false; quietUntil = Date.now() + 400; micDot(); then && then(); };
+  if (!('speechSynthesis' in window) || window.__muteSpeech) { setTimeout(done, 10); return; }
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text); u.rate = 1.08;
+  u.onend = done; u.onerror = done; speaking = true; micDot();
+  speechSynthesis.speak(u);
+}
+
+// ---------- speech in ----------
+let rec = null, recWanted = false, handled = {};
+function startVoice() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { $('heardtxt').textContent = 'Voice not available in this browser. Use the touch backup.'; return; }
+  rec = new SR(); rec.lang = 'en-US'; rec.continuous = true; rec.interimResults = true;
+  let interimT = null;
+  rec.onresult = ev => {
+    if (speaking || Date.now() < quietUntil) return;
+    const i = ev.results.length - 1, r = ev.results[i], text = r[0].transcript.trim();
+    $('heardtxt').textContent = text;
+    const fire = () => {
+      const prev = handled[i] || '';
+      let t = text; if (prev && text.startsWith(prev)) t = text.slice(prev.length).trim(); else if (prev === text) t = '';
+      if (!t) return; handled[i] = text; heard(t);
+    };
+    clearTimeout(interimT);
+    if (r.isFinal) fire(); else interimT = setTimeout(fire, 800); // iPhone may never send final text
+  };
+  rec.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { recWanted = false; $('heardtxt').textContent = 'Microphone or speech recognition is blocked. Check Siri and microphone settings.'; } };
+  rec.onend = () => { handled = {}; micDot(); if (recWanted) setTimeout(() => { try { rec.start(); micDot(true); } catch (_) {} }, 250); };
+  recWanted = true; try { rec.start(); micDot(true); } catch (_) {}
+}
+function micDot(on) { const d = $('micdot'); d.className = 'mic' + (speaking ? ' speak' : (recWanted || on ? ' on' : '')); }
+
+// ---------- state helpers ----------
+const P = () => g.players[g.cur];
+function push() { history.push({ g, phase, lastRoll }); if (history.length > 200) history.shift(); }
+function setStatus(t, cls = '') { const s = $('status'); s.textContent = t; s.className = cls; }
+function logLine() { $('log').innerHTML = g.log.slice().reverse().map(t => `<li>${esc(t)}</li>`).join(''); }
+function nextPrompt() { return `${P().name}, roll ${g.turn.dice === 5 ? 'all five' : g.turn.dice}.`; }
+
+function render() {
+  if (!g) return;
+  $('board').innerHTML = g.players.map((p, i) =>
+    `<div class="pl ${i === g.cur && g.winner === null ? 'cur' : ''} ${p.on ? '' : 'off'}"><div class="n">${esc(p.name)}</div><div class="s">${fmt(p.score)}</div><div class="tag">${p.on ? 'need ' + fmt(TARGET - p.score) : 'not on board'}</div></div>`).join('');
+  logLine();
+  $('who').textContent = g.winner !== null ? `${g.players[g.winner].name} wins!` : `${P().name}'s turn`;
+  $('turnpts').textContent = g.winner !== null ? '' : `Turn: ${fmt(g.turn.pts)} · ${g.turn.dice} dice`;
+  const shown = phase === 'confirmRoll' ? pending.faces : (g.turn.roll || manual);
+  $('rollrow').innerHTML = shown.map((f, i) =>
+    `<div class="die ${selected.has(i) ? 'sel' : ''} ${phase === 'confirmRoll' || (!g.turn.roll && manual.length) ? 'pending' : ''}" data-i="${i}">${f}</div>`).join('');
+}
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ---------- game flow ----------
+function proposeRoll(faces, src) {
+  if (g.winner !== null) return;
+  if (faces.length !== g.turn.dice) { speak(`I need ${g.turn.dice} dice, I got ${faces.length}.`); return; }
+  clearTimeout(confirmTimer);
+  pending = { faces: [...faces].sort((a, b) => a - b), src }; phase = 'confirmRoll'; manual = []; selected.clear(); render();
+  speak(facesSay(pending.faces) + '.', () => { if (phase === 'confirmRoll') confirmTimer = setTimeout(commitRoll, CONFIRM_MS); });
+}
+function commitRoll() {
+  clearTimeout(confirmTimer); if (phase !== 'confirmRoll') return;
+  const faces = pending.faces; pending = null;
+  push(); const before = g;
+  try {
+    const r = applyRoll(g, faces); g = r.game; lastRoll = { faces, before }; camHold = true;
+    if (r.event === 'bust') { phase = 'roll'; logLine(g.log.at(-1)); render(); speak(`Bust, ${r.why}. ${nextPrompt()}`); setStatus(`Bust (${r.why}). ${nextPrompt()}`, 'bad'); }
+    else { phase = 'keep'; render(); speak('What do you keep?'); }
+  } catch (e) { history.pop(); phase = 'roll'; render(); speak(e.message); }
+}
+function doKeep(keep) {
+  if (!g.turn.roll) { speak('Roll first.'); return; }
+  if (keep === null) { speak('Which dice do you keep?'); return; }
+  push();
+  try {
+    const r = applyKeep(g, keep); g = r.game; lastRoll = null; selected.clear(); camHold = true;
+    if (r.event === 'win') { phase = 'over'; logLine(g.log.at(-1)); render(); speak(`${P().name} hits exactly ten thousand and wins!`, null); setStatus(`${P().name} wins!`, 'good'); return; }
+    phase = 'roll'; render();
+    speak(`${r.pts} points. Turn ${g.turn.pts}. ${r.hot ? 'Hot dice, roll all five.' : 'Roll ' + g.turn.dice + '.'}`);
+  } catch (e) { history.pop(); speak(e.message); }
+}
+function askBank(keep) {
+  let g2 = g;
+  try {
+    if (g.turn.roll) {
+      const r = applyKeep(g, keep || 'all');
+      if (r.event === 'win') { push(); g = r.game; phase = 'over'; render(); speak(`${P().name} hits exactly ten thousand and wins!`); setStatus(`${P().name} wins!`, 'good'); return; }
+      g2 = r.game;
+    }
+  } catch (e) { speak(e.message); return; }
+  const c = canBank(g2); if (!c.ok) { speak(c.why); return; }
+  const p = g2.players[g2.cur];
+  pending = { g2, back: phase }; phase = 'confirmBank';
+  speak(`Bank ${g2.turn.pts} for ${p.name}, total ${p.score + g2.turn.pts}? Say yes.`);
+}
+function commitBank() {
+  push(); const r = applyBank(pending.g2); g = r.game; pending = null; lastRoll = null; selected.clear(); camHold = true;
+  logLine(g.log.at(-1));
+  if (r.event === 'win') { phase = 'over'; render(); speak(`${P().name} wins with exactly ten thousand!`); setStatus(`${P().name} wins!`, 'good'); return; }
+  phase = 'roll'; render(); speak(`Banked. ${nextPrompt()}`);
+}
+function undo() {
+  clearTimeout(confirmTimer); pending = null;
+  const h = history.pop(); if (!h) { speak('Nothing to undo.'); return; }
+  g = h.g; phase = h.phase === 'confirmRoll' || h.phase === 'confirmBank' ? (g.turn.roll ? 'keep' : 'roll') : h.phase; lastRoll = h.lastRoll; selected.clear(); manual = [];
+  render(); speak(`Undone. ${P().name}, turn ${g.turn.pts}${g.turn.roll ? ', roll was ' + facesSay(g.turn.roll) : ', ' + g.turn.dice + ' dice to roll'}.`);
+}
+function sayScores() {
+  speak(g.players.map(p => `${p.name} ${p.score}`).join(', ') + `. ${P().name} has ${g.turn.pts} this turn.`);
+}
+function fixFaces(faces, from, to) {
+  const i = faces.indexOf(from); if (i < 0) return null;
+  const f = [...faces]; f[i] = to; return f;
+}
+
+function heard(text) {
+  const cmd = parseCommand(text, { state: phase, roll: g && (g.turn.roll || pending?.faces), dice: g && g.turn.dice });
+  if (!cmd || !g) return;
+  switch (cmd.cmd) {
+    case 'undo': return undo();
+    case 'repeat': return sayScores();
+    case 'newgame': phase === 'confirmNew' ? null : (pending = { back: phase }, phase = 'confirmNew', speak('Start a new game? Say yes.')); return;
+    case 'yes':
+      if (phase === 'confirmRoll') return commitRoll();
+      if (phase === 'confirmBank') return commitBank();
+      if (phase === 'confirmNew') return location.reload();
+      return;
+    case 'no':
+      if (phase === 'confirmRoll') { clearTimeout(confirmTimer); pending = null; phase = 'roll'; camHold = true; render(); speak('Okay. Say the dice, or I will read them again.'); }
+      else if (phase === 'confirmBank' || phase === 'confirmNew') { phase = pending.back; pending = null; render(); speak('Cancelled.'); }
+      return;
+    case 'fix': {
+      if (phase === 'confirmRoll') { const f = fixFaces(pending.faces, cmd.from, cmd.to); if (!f) return speak(`I don't have a ${WORD[cmd.from]}.`); return proposeRoll(f, 'voice'); }
+      if (lastRoll) { // correct the roll just accepted (also undoes a bust)
+        const f = fixFaces(lastRoll.faces, cmd.from, cmd.to); if (!f) return speak(`I don't have a ${WORD[cmd.from]}.`);
+        g = lastRoll.before; history.pop(); lastRoll = null; phase = 'roll'; return proposeRoll(f, 'voice');
+      }
+      return speak('Nothing to correct.');
+    }
+    case 'setroll':
+      if (phase === 'roll' || phase === 'confirmRoll') return proposeRoll(cmd.faces, 'voice');
+      if (phase === 'keep' && lastRoll) { g = lastRoll.before; history.pop(); lastRoll = null; phase = 'roll'; return proposeRoll(cmd.faces, 'voice'); }
+      return;
+    case 'keep':
+      if (phase === 'confirmRoll') { commitRoll(); if (phase !== 'keep') return; }
+      if (phase === 'keep') return doKeep(cmd.keep);
+      return;
+    case 'bank':
+      if (phase === 'confirmRoll') { commitRoll(); if (phase !== 'keep') return; }
+      if (phase === 'keep' || phase === 'roll') return askBank(cmd.keep);
+      return;
+  }
+}
+
+// ---------- camera ----------
+let video, ctx2, octx, camHold = false, steadyKey = '', steadyN = 0, lastRes = null;
+const FW = 640, FH = 480;
+async function startCamera() {
+  video = $('video');
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+    video.srcObject = s; await video.play();
+  } catch (e) { $('camnote').textContent = 'Camera off (' + e.name + '). Say the dice instead.'; return; }
+  const c = document.createElement('canvas'); c.width = FW; c.height = FH; ctx2 = c.getContext('2d', { willReadFrequently: true });
+  const o = $('overlay'); o.width = FW; o.height = FH; octx = o.getContext('2d');
+  setInterval(frame, FRAME_MS);
+}
+function frame() {
+  if (!video || video.readyState < 2 || !g || g.winner !== null) return;
+  // draw the frame with the same centre-crop as object-fit:cover at 4:3
+  const vw = video.videoWidth, vh = video.videoHeight, sc = Math.max(FW / vw, FH / vh);
+  const sw = FW / sc, sh = FH / sc; ctx2.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, FW, FH);
+  const want = g.turn.dice;
+  const t0 = performance.now();
+  const res = readDice(toGray(ctx2.getImageData(0, 0, FW, FH).data, FW, FH), FW, FH, { expect: want });
+  lastRes = res; drawOverlay(res);
+  const ok = res.ok && res.faces.length === want;
+  $('camnote').textContent = `${ok ? 'Reading ' + res.faces.join(' ') : (res.why || 'Looking for ' + want + ' dice')} · ${Math.round(performance.now() - t0)} ms`;
+  const key = ok ? res.faces.join('') : '';
+  if (camHold) { if (!ok || (lastRoll && key !== lastRoll.faces.join(''))) camHold = false; steadyN = 0; return; }
+  if (phase !== 'roll' || speaking || !ok) { steadyN = 0; steadyKey = ''; return; }
+  if (key === steadyKey) steadyN++; else { steadyKey = key; steadyN = 1; }
+  if (steadyN >= STEADY_N) { steadyN = 0; proposeRoll(res.faces, 'camera'); }
+}
+function drawOverlay(res) {
+  octx.clearRect(0, 0, FW, FH);
+  for (const d of res.dice || []) {
+    octx.strokeStyle = d.ok ? '#5fd18b' : '#ff6b5e'; octx.lineWidth = 3;
+    octx.beginPath(); octx.arc(d.x, d.y, Math.max(d.r, 14), 0, 7); octx.stroke();
+    octx.fillStyle = '#f5c542'; octx.font = 'bold 28px system-ui'; octx.fillText(d.face, d.x + d.r + 2, d.y - d.r);
+  }
+}
+function snapPhoto() {
+  if (!ctx2) { setStatus('Camera is off.'); return; }
+  const r = lastRes ? lastRes.faces.join('') : 'none';
+  ctx2.canvas.toBlob(b => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+    a.download = `barbs-test-${Date.now()}-expect${g.turn.dice}-read${r}.jpg`; a.click();
+  }, 'image/jpeg', 0.92);
+}
+
+// ---------- setup & touch backup ----------
+function setup() {
+  const sel = $('nplayers');
+  for (let n = 1; n <= 8; n++) sel.add(new Option(n, n, false, n === 2));
+  const names = () => { const n = +sel.value, box = $('names'), old = [...box.querySelectorAll('input')].map(i => i.value);
+    box.innerHTML = ''; for (let i = 0; i < n; i++) { const inp = document.createElement('input'); inp.value = old[i] || `Player ${i + 1}`; box.appendChild(inp); } };
+  sel.onchange = names; names();
+  $('start').onclick = async () => {
+    const ns = [...$('names').querySelectorAll('input')].map((i, k) => i.value.trim() || `Player ${k + 1}`);
+    g = newGame(ns); phase = 'roll'; history = [];
+    $('setup').classList.add('hidden'); $('game').classList.remove('hidden'); render();
+    try { await navigator.wakeLock?.request('screen'); } catch (_) {}
+    startVoice(); startCamera();
+    speak(`New game, ${ns.length} players. ${nextPrompt()}`);
+  };
+  document.querySelectorAll('#faceentry [data-f]').forEach(b => b.onclick = () => {
+    if (phase !== 'roll' && phase !== 'confirmRoll') return;
+    if (phase === 'confirmRoll') { clearTimeout(confirmTimer); pending = null; phase = 'roll'; }
+    manual.push(+b.dataset.f); render(); if (manual.length === g.turn.dice) proposeRoll(manual, 'touch');
+  });
+  $('clearroll').onclick = () => { manual = []; render(); };
+  $('rollrow').onclick = e => { const d = e.target.closest('.die'); if (!d || phase !== 'keep') return;
+    const i = +d.dataset.i; selected.has(i) ? selected.delete(i) : selected.add(i); render(); };
+  $('btnaccept').onclick = () => phase === 'confirmRoll' && commitRoll();
+  $('btnkeep').onclick = () => phase === 'keep' && doKeep(selected.size ? [...selected].map(i => g.turn.roll[i]) : null);
+  $('btnbank').onclick = () => (phase === 'keep' || phase === 'roll') && askBank(selected.size ? [...selected].map(i => g.turn.roll[i]) : null);
+  $('btnyes').onclick = () => heard('yes');
+  $('btnundo').onclick = undo;
+  $('cmdgo').onclick = () => { heard($('cmd').value); $('cmd').value = ''; };
+  $('cmd').onkeydown = e => { if (e.key === 'Enter') $('cmdgo').onclick(); };
+  $('snap').onclick = snapPhoto;
+  $('newgame').onclick = () => heard('new game');
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+setup();
+window.__barbs = { heard, proposeRoll, state: () => ({ g, phase, pending }) };

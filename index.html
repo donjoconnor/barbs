@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Barbs">
+<meta name="theme-color" content="#14301f">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+<title>Barbs Scorekeeper</title>
+</head>
+<body>
+<section id="setup" class="screen">
+  <h1>Barbs</h1>
+  <p class="sub">Scorekeeper. 600 to get on the board, exactly 10,000 to win.</p>
+  <label>How many players?
+    <select id="nplayers"></select></label>
+  <div id="names"></div>
+  <button id="start" class="big primary">Start game</button>
+  <p class="fine">Start turns on the camera and microphone. After that the game runs by voice; the screen is only a backup.</p>
+</section>
+
+<section id="game" class="screen hidden">
+  <div id="board"></div>
+  <div id="turn">
+    <div id="who"></div>
+    <div id="turnpts"></div>
+    <div id="status"></div>
+  </div>
+  <div id="camwrap">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="overlay"></canvas>
+    <div id="camnote"></div>
+  </div>
+  <div id="rollrow"></div>
+  <div id="heard"><span class="mic" id="micdot"></span> <span id="heardtxt">…</span></div>
+
+  <details id="backup">
+    <summary>Touch backup</summary>
+    <div class="row" id="faceentry">
+      <span>Enter roll:</span>
+      <button data-f="1">1</button><button data-f="2">2</button><button data-f="3">3</button>
+      <button data-f="4">4</button><button data-f="5">5</button><button data-f="6">6</button>
+      <button id="clearroll">Clear</button>
+    </div>
+    <div class="row">
+      <button id="btnaccept">Accept roll</button>
+      <button id="btnkeep">Keep tapped dice</button>
+      <button id="btnbank">Bank</button>
+      <button id="btnyes">Yes</button>
+      <button id="btnundo">Undo</button>
+    </div>
+    <div class="row">
+      <input id="cmd" placeholder="Type a voice command" autocomplete="off">
+      <button id="cmdgo">Say</button>
+    </div>
+    <div class="row">
+      <button id="snap">Save test photo</button>
+      <button id="newgame">New game</button>
+    </div>
+  </details>
+  <ol id="log"></ol>
+</section>
+<script type="module" src="app.js"></script>
+</body>
+</html>

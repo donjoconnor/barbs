@@ -1,0 +1,7 @@
+.secrets/
+gh-login.log
+.venv*/
+model-src/
+testimgs/
+tools/node_modules/
+*.log
