@@ -236,25 +236,63 @@ function heard(text) {
 // ---------- camera ----------
 let video, ctx2, octx, camHold = false, steadyKey = '', steadyN = 0, lastRes = null;
 const FW = 640, FH = 480;
-async function startCamera() {
-  video = $('video'); let s;
-  try {
-    s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
-    video.srcObject = s; await video.play();
-  } catch (e) { $('camnote').textContent = 'Camera off (' + e.name + '). Say the dice instead.'; return; }
-  const c = document.createElement('canvas'); c.width = FW; c.height = FH; ctx2 = c.getContext('2d', { willReadFrequently: true });
-  const o = $('overlay'); o.width = FW; o.height = FH; octx = o.getContext('2d');
-  $('camnote').textContent = 'Camera on. Waiting for your roll.';
-  if (!frameTimer) frameTimer = setInterval(frame, FRAME_MS);
-  if (camWatch) return;
-  // iPhone can pause the camera preview when speech or the mic changes the audio session; keep it running
-  camWatch = setInterval(() => {
-    const t = video.srcObject && video.srcObject.getVideoTracks()[0];
-    if (t && t.readyState === 'ended' && !camRestarting) { camRestarting = true; startCamera().finally(() => { camRestarting = false; }); return; }
-    if (video.paused) video.play().catch(() => {});
-  }, 1000);
+// Version 7: iPhone showed a black camera box. The camera now starts before the mic, every stage is shown on screen,
+// a muted or frozen picture restarts the camera on its own, and tapping the camera box restarts it too.
+let camRestarting = false, frameTimer = null, camWatch = null, camStream = null, camState = 'off', camFrames = 0, camLastFrames = 0, camStill = 0, camTries = 0, camLastStart = 0;
+const camNote = t => { $('camnote').textContent = t; };
+function camStop() { try { camStream && camStream.getTracks().forEach(t => t.stop()); } catch (_) {} camStream = null; }
+function countFrames() { // counts real decoded frames where the browser supports it
+  if (video && video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => { camFrames++; countFrames(); });
 }
-let camRestarting = false, frameTimer = null, camWatch = null;
+async function getCam() {
+  const tries = [
+    { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false },
+    { video: { facingMode: 'environment' }, audio: false },
+    { video: true, audio: false }];
+  let err;
+  for (const c of tries) { try { return await navigator.mediaDevices.getUserMedia(c); } catch (e) { err = e; if (e.name === 'NotAllowedError' || e.name === 'SecurityError') break; } }
+  throw err;
+}
+async function startCamera(why) {
+  video = $('video');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camState = 'unsupported'; camNote('This browser can\'t open the camera here. Open the app in Safari. Say the dice instead.'); return; }
+  camState = 'starting'; camLastStart = Date.now(); camTries++;
+  camNote(why ? 'No picture. Restarting camera…' : 'Starting camera…');
+  video.muted = true; video.setAttribute('muted', ''); video.setAttribute('playsinline', ''); video.playsInline = true; video.autoplay = true;
+  let s;
+  try { s = await getCam(); }
+  catch (e) { camState = 'error'; camNote('Camera off (' + e.name + '). Tap here to try again, or say the dice.'); return; }
+  camStop(); camStream = s; video.srcObject = s;
+  const t = s.getVideoTracks()[0];
+  if (t) { t.onmute = () => { camNote('Camera paused by iPhone. Restarting…'); }; t.onended = () => { camState = 'ended'; }; }
+  try { await Promise.race([video.play(), new Promise((_, r) => setTimeout(() => r(new Error('play timeout')), 3000))]); }
+  catch (e) { camNote('Camera allowed, picture not showing yet. Tap here.'); }
+  if (!ctx2) { const c = document.createElement('canvas'); c.width = FW; c.height = FH; ctx2 = c.getContext('2d', { willReadFrequently: true }); }
+  if (!octx) { const o = $('overlay'); o.width = FW; o.height = FH; octx = o.getContext('2d'); }
+  camState = 'on'; camStill = 0; camLastFrames = camFrames; countFrames();
+  if (video.videoWidth) camNote('Camera on. Waiting for your roll.');
+  if (!frameTimer) frameTimer = setInterval(frame, FRAME_MS);
+  if (!camWatch) camWatch = setInterval(camCheck, 1000);
+}
+function camLive() { // is a real picture arriving?
+  const t = camStream && camStream.getVideoTracks()[0];
+  if (!t || t.readyState === 'ended') return false;
+  if (t.muted || !video.videoWidth || video.readyState < 2) return false;
+  if (video.requestVideoFrameCallback) { const moving = camFrames !== camLastFrames; camLastFrames = camFrames; return moving; }
+  return true;
+}
+function camCheck() {
+  if (camState !== 'on' || camRestarting) return;
+  if (video.paused) video.play().catch(() => {});
+  if (camLive()) { camStill = 0; if (/Starting|Restarting|paused|not showing/.test($('camnote').textContent)) camNote('Camera on. Waiting for your roll.'); return; }
+  camStill++;
+  // no picture for 3 s: restart the camera, backing off after repeated failures
+  if (camStill >= 3 && Date.now() - camLastStart > Math.min(3000 * camTries, 15000)) camRestart('auto');
+}
+function camRestart(why) {
+  if (camRestarting) return; camRestarting = true;
+  startCamera(why).finally(() => { camRestarting = false; });
+}
 function frame() {
   if (!video || video.readyState < 2 || !g || g.winner !== null) return;
   if (phase !== 'roll' || speaking) { steadyN = 0; steadyKey = ''; return; } // only read dice when waiting for a roll
@@ -328,7 +366,7 @@ function setup() {
     g = newGame(ns); phase = 'roll'; history = [];
     $('setup').classList.add('hidden'); $('game').classList.remove('hidden'); render();
     speak(`New game, ${ns.length} players. ${nextPrompt()}`); // first speech inside the tap
-    startVoice(); startCamera();
+    startCamera().finally(() => setTimeout(startVoice, 400)); // camera first: starting the mic first can blank the camera on iPhone
     try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {}); } catch (_) {}
   };
   document.querySelectorAll('.testsound').forEach(b => b.onclick = testSound);
@@ -341,6 +379,7 @@ function setup() {
   $('clearroll').onclick = () => { manual = []; render(); };
   $('rollrow').onclick = e => { const d = e.target.closest('.die'); if (!d || phase !== 'keep') return;
     const i = +d.dataset.i; selected.has(i) ? selected.delete(i) : selected.add(i); render(); };
+  $('camwrap').onclick = () => { if (video && video.srcObject && camLive()) { video.play().catch(() => {}); return; } camTries = 0; camRestart('tap'); };
   $('btnaccept').onclick = () => phase === 'confirmRoll' && commitRoll();
   $('btnkeep').onclick = () => phase === 'keep' && doKeep(selected.size ? [...selected].map(i => g.turn.roll[i]) : null);
   $('btnbank').onclick = () => (phase === 'keep' || phase === 'roll') && askBank(selected.size ? [...selected].map(i => g.turn.roll[i]) : null);
@@ -353,4 +392,4 @@ function setup() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
 }
 setup();
-window.__barbs = { heard, proposeRoll, speak, cvMode: () => cvMode, state: () => ({ g, phase, pending }) };
+window.__barbs = { heard, proposeRoll, speak, cvMode: () => cvMode, cam: () => ({ camState, camTries, note: $('camnote').textContent }), state: () => ({ g, phase, pending }) };
