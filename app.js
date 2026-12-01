@@ -237,15 +237,24 @@ function heard(text) {
 let video, ctx2, octx, camHold = false, steadyKey = '', steadyN = 0, lastRes = null;
 const FW = 640, FH = 480;
 async function startCamera() {
-  video = $('video');
+  video = $('video'); let s;
   try {
-    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+    s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
     video.srcObject = s; await video.play();
   } catch (e) { $('camnote').textContent = 'Camera off (' + e.name + '). Say the dice instead.'; return; }
   const c = document.createElement('canvas'); c.width = FW; c.height = FH; ctx2 = c.getContext('2d', { willReadFrequently: true });
   const o = $('overlay'); o.width = FW; o.height = FH; octx = o.getContext('2d');
-  setInterval(frame, FRAME_MS);
+  $('camnote').textContent = 'Camera on. Waiting for your roll.';
+  if (!frameTimer) frameTimer = setInterval(frame, FRAME_MS);
+  if (camWatch) return;
+  // iPhone can pause the camera preview when speech or the mic changes the audio session; keep it running
+  camWatch = setInterval(() => {
+    const t = video.srcObject && video.srcObject.getVideoTracks()[0];
+    if (t && t.readyState === 'ended' && !camRestarting) { camRestarting = true; startCamera().finally(() => { camRestarting = false; }); return; }
+    if (video.paused) video.play().catch(() => {});
+  }, 1000);
 }
+let camRestarting = false, frameTimer = null, camWatch = null;
 function frame() {
   if (!video || video.readyState < 2 || !g || g.winner !== null) return;
   if (phase !== 'roll' || speaking) { steadyN = 0; steadyKey = ''; return; } // only read dice when waiting for a roll
@@ -253,8 +262,9 @@ function frame() {
   const vw = video.videoWidth, vh = video.videoHeight, sc = Math.max(FW / vw, FH / vh);
   const sw = FW / sc, sh = FH / sc; ctx2.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, FW, FH);
   const want = g.turn.dice;
-  if (cvWorker) { // off-main-thread path: send the frame, drop frames while the worker is busy
-    if (cvBusy && performance.now() - cvSent < 2000) return; cvBusy = true; cvSent = performance.now();
+  if (cvWorker && cvBusy && performance.now() - cvSent > 1500) { if (++cvMiss >= 2) workerFail('no reply'); cvBusy = false; }
+  if (cvWorker && cvReady) { // off-main-thread path: send the frame, drop frames while the worker is busy
+    if (cvBusy) return; cvBusy = true; cvSent = performance.now();
     const img = ctx2.getImageData(0, 0, FW, FH);
     cvWorker.postMessage({ id: ++cvId, buf: img.data.buffer, w: FW, h: FH, expect: want }, [img.data.buffer]);
     return;
@@ -263,16 +273,25 @@ function frame() {
   const res = readDice(toGray(ctx2.getImageData(0, 0, FW, FH).data, FW, FH), FW, FH, { expect: want });
   handleRead(res, want, performance.now() - t0);
 }
-let cvWorker = null, cvBusy = false, cvId = 0, cvSent = 0;
+// Version 6: the worker must say hello within 2 s and answer frames within 1.5 s, or we read dice on the main thread
+// (some iPhone Safari versions load module workers silently broken, which left the camera never reading in v5).
+let cvWorker = null, cvReady = false, cvBusy = false, cvId = 0, cvSent = 0, cvMiss = 0, cvMode = 'main';
+function workerFail(why) { try { cvWorker && cvWorker.terminate(); } catch (_) {} cvWorker = null; cvReady = false; cvBusy = false; cvMode = 'main'; window.__cvWhy = why; }
 try {
-  cvWorker = new Worker('./cv-worker.js', { type: 'module' });
-  cvWorker.onmessage = e => { cvBusy = false; if (!g || g.winner !== null || phase !== 'roll' || speaking) return; handleRead(e.data.res, g.turn.dice, e.data.ms); };
-  cvWorker.onerror = () => { cvWorker = null; cvBusy = false; }; // fall back to main-thread reading
-} catch (_) { cvWorker = null; }
+  if (!window.__noWorker) {
+    cvWorker = new Worker('./cv-worker.js', { type: 'module' });
+    cvWorker.onmessage = e => {
+      if (e.data && e.data.hello) { cvReady = true; cvMode = 'bg'; return; }
+      cvBusy = false; cvMiss = 0; if (!g || g.winner !== null || phase !== 'roll' || speaking) return; handleRead(e.data.res, g.turn.dice, e.data.ms);
+    };
+    cvWorker.onerror = () => workerFail('error'); cvWorker.onmessageerror = () => workerFail('messageerror');
+    setTimeout(() => { if (!cvReady) workerFail('no hello'); }, 2000);
+  }
+} catch (_) { workerFail('constructor'); }
 function handleRead(res, want, ms) {
   lastRes = res; drawOverlay(res);
   const ok = res.ok && res.faces.length === want;
-  $('camnote').textContent = `${ok ? 'Reading ' + res.faces.join(' ') : (res.why || 'Looking for ' + want + ' dice')} · ${Math.round(ms)} ms`;
+  $('camnote').textContent = `${ok ? 'Reading ' + res.faces.join(' ') : (res.why || 'Looking for ' + want + ' dice')} · ${Math.round(ms)} ms ${cvMode}`;
   const key = ok ? res.faces.join('') : '';
   if (camHold) { if (!ok || (lastRoll && key !== lastRoll.faces.join(''))) camHold = false; steadyN = 0; return; }
   if (phase !== 'roll' || speaking || !ok) { steadyN = 0; steadyKey = ''; return; }
@@ -334,4 +353,4 @@ function setup() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
 }
 setup();
-window.__barbs = { heard, proposeRoll, speak, state: () => ({ g, phase, pending }) };
+window.__barbs = { heard, proposeRoll, speak, cvMode: () => cvMode, state: () => ({ g, phase, pending }) };
