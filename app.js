@@ -7,7 +7,7 @@ const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('en-US');
 const WORD = ['zero', 'one', 'two', 'three', 'four', 'five', 'six'];
 const facesSay = f => f.map(x => WORD[x]).join(', ');
-const CONFIRM_MS = 2500, STEADY_N = 4, FRAME_MS = 250;
+const CONFIRM_MS = 1200, STEADY_N = 3, FRAME_MS = 200, RATE = 1.1; // speed pass Nov 30 2026 (was 2500 / 4 / 250 / 1.0)
 
 let g = null, phase = 'setup', pending = null, history = [], lastRoll = null;
 let selected = new Set(), manual = [], confirmTimer = null;
@@ -48,16 +48,21 @@ function unlockAudio() { // call synchronously inside a tap
 function speak(text, then) {
   setStatus(text);
   const my = ++speakSeq; let fin = false;
-  const done = () => { if (fin) return; fin = true; if (my !== speakSeq) return; speaking = false; quietUntil = Date.now() + 400; micDot(); setTimeout(recStart, 300); then && then(); };
+  const done = () => { clearInterval(poll); if (fin) return; fin = true; if (my !== speakSeq) return; speaking = false; quietUntil = Date.now() + 200; micDot(); setTimeout(recStart, 150); then && then(); };
+  let poll = null;
   if (!HAS_TTS || window.__muteSpeech) { setTimeout(done, 10); return; }
   speaking = true; micDot(); recStop();
-  const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = 1.0; u.volume = 1; if (voice) { try { u.voice = voice; } catch (_) {} }
+  const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = RATE; u.volume = 1; if (voice) { try { u.voice = voice; } catch (_) {} }
   u.onend = done; u.onerror = done;
   const busy = speechSynthesis.speaking || speechSynthesis.pending;
   if (busy) speechSynthesis.cancel();
   const go = () => { try { speechSynthesis.resume(); } catch (_) {} speechSynthesis.speak(u); };
   if (busy) setTimeout(go, 120); else go(); // iOS can drop an utterance queued right after cancel()
-  setTimeout(done, 2500 + text.length * 90); // iOS sometimes never fires onend; don't hang the game
+  // iOS often never fires onend: watch speechSynthesis.speaking and finish ~150 ms after it stops,
+  // instead of waiting out the long safety timer (which made every line feel slow).
+  let started = false; const t0 = Date.now();
+  poll = setInterval(() => { const sp = speechSynthesis.speaking; if (sp) started = true; else if (started || Date.now() - t0 > 1500) done(); }, 150);
+  setTimeout(done, 1500 + text.length * 80); // last-resort safety timer
 }
 function testSound() {
   unlockAudio();
@@ -98,10 +103,10 @@ function startVoice() {
       if (!t) return; handled[i] = text; heard(t);
     };
     clearTimeout(interimT);
-    if (r.isFinal) fire(); else interimT = setTimeout(fire, 800); // iPhone may never send final text
+    if (r.isFinal) fire(); else interimT = setTimeout(fire, 500); // iPhone may never send final text
   };
   rec.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { recWanted = false; $('heardtxt').textContent = 'Microphone or speech recognition is blocked. Check Siri and microphone settings.'; } };
-  rec.onend = () => { recRunning = false; handled = {}; micDot(); if (recWanted && !speaking) setTimeout(recStart, 250); };
+  rec.onend = () => { recRunning = false; handled = {}; micDot(); if (recWanted && !speaking) setTimeout(recStart, 100); };
   recWanted = true; recStart();
 }
 function micDot(on) { const d = $('micdot'); d.className = 'mic' + (speaking ? ' speak' : (recWanted || on ? ' on' : '')); }
@@ -141,7 +146,7 @@ function commitRoll() {
   try {
     const r = applyRoll(g, faces); g = r.game; lastRoll = { faces, before }; camHold = true;
     if (r.event === 'bust') { phase = 'roll'; logLine(g.log.at(-1)); render(); speak(`Bust, ${r.why}. ${nextPrompt()}`); setStatus(`Bust (${r.why}). ${nextPrompt()}`, 'bad'); }
-    else { phase = 'keep'; render(); speak('What do you keep?'); }
+    else { phase = 'keep'; render(); speak('Keep?'); }
   } catch (e) { history.pop(); phase = 'roll'; render(); speak(e.message); }
 }
 function doKeep(keep) {
@@ -152,7 +157,7 @@ function doKeep(keep) {
     const r = applyKeep(g, keep); g = r.game; lastRoll = null; selected.clear(); camHold = true;
     if (r.event === 'win') { phase = 'over'; logLine(g.log.at(-1)); render(); speak(`${P().name} hits exactly ten thousand and wins!`, null); setStatus(`${P().name} wins!`, 'good'); return; }
     phase = 'roll'; render();
-    speak(`${r.pts} points. Turn ${g.turn.pts}. ${r.hot ? 'Hot dice, roll all five.' : 'Roll ' + g.turn.dice + '.'}`);
+    speak(`${r.pts}. Turn ${g.turn.pts}. ${r.hot ? 'Hot dice, roll five.' : 'Roll ' + g.turn.dice + '.'}`);
   } catch (e) { history.pop(); speak(e.message); }
 }
 function askBank(keep) {
@@ -167,7 +172,7 @@ function askBank(keep) {
   const c = canBank(g2); if (!c.ok) { speak(c.why); return; }
   const p = g2.players[g2.cur];
   pending = { g2, back: phase }; phase = 'confirmBank';
-  speak(`Bank ${g2.turn.pts} for ${p.name}, total ${p.score + g2.turn.pts}? Say yes.`);
+  speak(`Bank ${g2.turn.pts}, total ${p.score + g2.turn.pts}?`);
 }
 function commitBank() {
   push(); const r = applyBank(pending.g2); g = r.game; pending = null; lastRoll = null; selected.clear(); camHold = true;
@@ -243,15 +248,31 @@ async function startCamera() {
 }
 function frame() {
   if (!video || video.readyState < 2 || !g || g.winner !== null) return;
+  if (phase !== 'roll' || speaking) { steadyN = 0; steadyKey = ''; return; } // only read dice when waiting for a roll
   // draw the frame with the same centre-crop as object-fit:cover at 4:3
   const vw = video.videoWidth, vh = video.videoHeight, sc = Math.max(FW / vw, FH / vh);
   const sw = FW / sc, sh = FH / sc; ctx2.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, FW, FH);
   const want = g.turn.dice;
+  if (cvWorker) { // off-main-thread path: send the frame, drop frames while the worker is busy
+    if (cvBusy && performance.now() - cvSent < 2000) return; cvBusy = true; cvSent = performance.now();
+    const img = ctx2.getImageData(0, 0, FW, FH);
+    cvWorker.postMessage({ id: ++cvId, buf: img.data.buffer, w: FW, h: FH, expect: want }, [img.data.buffer]);
+    return;
+  }
   const t0 = performance.now();
   const res = readDice(toGray(ctx2.getImageData(0, 0, FW, FH).data, FW, FH), FW, FH, { expect: want });
+  handleRead(res, want, performance.now() - t0);
+}
+let cvWorker = null, cvBusy = false, cvId = 0, cvSent = 0;
+try {
+  cvWorker = new Worker('./cv-worker.js', { type: 'module' });
+  cvWorker.onmessage = e => { cvBusy = false; if (!g || g.winner !== null || phase !== 'roll' || speaking) return; handleRead(e.data.res, g.turn.dice, e.data.ms); };
+  cvWorker.onerror = () => { cvWorker = null; cvBusy = false; }; // fall back to main-thread reading
+} catch (_) { cvWorker = null; }
+function handleRead(res, want, ms) {
   lastRes = res; drawOverlay(res);
   const ok = res.ok && res.faces.length === want;
-  $('camnote').textContent = `${ok ? 'Reading ' + res.faces.join(' ') : (res.why || 'Looking for ' + want + ' dice')} · ${Math.round(performance.now() - t0)} ms`;
+  $('camnote').textContent = `${ok ? 'Reading ' + res.faces.join(' ') : (res.why || 'Looking for ' + want + ' dice')} · ${Math.round(ms)} ms`;
   const key = ok ? res.faces.join('') : '';
   if (camHold) { if (!ok || (lastRoll && key !== lastRoll.faces.join(''))) camHold = false; steadyN = 0; return; }
   if (phase !== 'roll' || speaking || !ok) { steadyN = 0; steadyKey = ''; return; }
@@ -313,4 +334,4 @@ function setup() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
 }
 setup();
-window.__barbs = { heard, proposeRoll, state: () => ({ g, phase, pending }) };
+window.__barbs = { heard, proposeRoll, speak, state: () => ({ g, phase, pending }) };
